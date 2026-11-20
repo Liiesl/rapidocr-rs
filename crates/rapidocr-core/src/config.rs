@@ -3,16 +3,111 @@
 //! The configuration can be serialized as TOML and is shared by the library API
 //! and the CLI. Stage-specific configs are required only when the corresponding
 //! [`PipelineConfig`] flag is enabled.
+//!
+//! For deployments, select schema and path policies explicitly:
+//!
+//! ```no_run
+//! use rapidocr_core::config::{ConfigLoadOptions, RapidOcrConfig};
+//! # fn main() -> rapidocr_core::OcrResult<()> {
+//! let config = RapidOcrConfig::from_toml_file_with_options(
+//!     "settings/ocr.toml", &ConfigLoadOptions::new(),
+//! )?;
+//! // Strict parsing; model and dictionary paths follow settings/ocr.toml.
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The original `from_toml_file` and `from_toml_str` methods retain permissive
+//! parsing, legacy top-level flag precedence, and paths as written.
 
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::error::{
+    ensure_config as ensure, ConfigErrorKind, OcrError, OcrResult as Result, ResultExt,
+};
+
+/// TOML schema and legacy pipeline-flag handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfigParseMode {
+    /// Reject unknown fields and contradictory legacy/nested pipeline flags.
+    /// Legacy flags alone, or equal aliases, remain accepted.
+    Strict,
+    /// Ignore unknown fields and let legacy top-level flags override `[pipeline]`.
+    Compatible,
+}
+
+/// Base used to resolve model and recognition-dictionary paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModelPathBase {
+    /// Keep paths as written; relative paths follow the working directory at use time.
+    AsProvided,
+    /// Resolve relative paths against the working directory at load time.
+    WorkingDirectory,
+    /// Resolve relative paths against the directory containing the TOML file.
+    ConfigDirectory,
+    /// Resolve relative paths against this explicit directory.
+    Directory(PathBuf),
+}
+
+/// Explicit parsing and path policy for loading a configuration file.
+///
+/// The default is strict parsing with paths rooted at the configuration file's
+/// directory. [`ConfigLoadOptions::compatible`] preserves the original loader's
+/// permissive parsing and unresolved paths.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ConfigLoadOptions {
+    /// Schema and legacy-flag policy.
+    pub parse_mode: ConfigParseMode,
+    /// Base for all configured model and dictionary paths, including disabled stages.
+    pub model_path_base: ModelPathBase,
+}
+
+impl ConfigLoadOptions {
+    /// Uses strict parsing and the configuration file's directory as the path base.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Preserves unknown-field tolerance, legacy overrides, and paths as written.
+    pub fn compatible() -> Self {
+        Self {
+            parse_mode: ConfigParseMode::Compatible,
+            model_path_base: ModelPathBase::AsProvided,
+        }
+    }
+
+    /// Replaces the parsing policy.
+    pub fn with_parse_mode(mut self, mode: ConfigParseMode) -> Self {
+        self.parse_mode = mode;
+        self
+    }
+
+    /// Replaces the model and dictionary path base.
+    pub fn with_model_path_base(mut self, base: ModelPathBase) -> Self {
+        self.model_path_base = base;
+        self
+    }
+}
+
+impl Default for ConfigLoadOptions {
+    fn default() -> Self {
+        Self {
+            parse_mode: ConfigParseMode::Strict,
+            model_path_base: ModelPathBase::ConfigDirectory,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 /// Full OCR pipeline configuration.
 pub struct RapidOcrConfig {
     /// Stage switches controlling detection, direction classification, and recognition.
@@ -43,18 +138,82 @@ pub struct RapidOcrConfig {
 }
 
 impl RapidOcrConfig {
+    /// Builds a configuration from optional stage configurations using the
+    /// standard pipeline-level defaults.
+    ///
+    /// Pipeline switches are derived from which stage configurations are
+    /// present. Call [`RapidOcrConfig::validate`] before using the configuration
+    /// when stages are assembled manually.
+    pub fn new(det: Option<DetConfig>, cls: Option<ClsConfig>, rec: Option<RecConfig>) -> Self {
+        Self {
+            pipeline: PipelineConfig::new(det.is_some(), cls.is_some(), rec.is_some()),
+            inference: InferenceOptions::default(),
+            text_score: 0.5,
+            min_side_len: 30,
+            max_side_len: 2000,
+            min_height: 30,
+            width_height_ratio: 8.0,
+            det,
+            cls,
+            rec,
+        }
+    }
+
     /// Builds the default `ppocrv6-small` configuration rooted at `model_dir`.
     pub fn ppocr_v6_small(model_dir: impl Into<PathBuf>) -> Self {
         crate::model::PPOCRV6_SMALL.config(model_dir)
     }
 
-    /// Reads and validates a TOML configuration file.
+    /// Reads and validates a TOML configuration file using the compatibility policy.
+    ///
+    /// Unknown fields are ignored, legacy flags override `[pipeline]`, and model
+    /// paths remain as written (relative to the working directory at use time).
+    /// Prefer [`Self::from_toml_file_with_options`] for an explicit deployment policy.
     pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_toml_file_with_options(path, &ConfigLoadOptions::compatible())
+    }
+
+    /// Reads a TOML file strictly, keeping model paths as written.
+    pub fn from_toml_file_strict(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_toml_file_with_options(
+            path,
+            &ConfigLoadOptions::new().with_model_path_base(ModelPathBase::AsProvided),
+        )
+    }
+
+    /// Reads a TOML file with explicit schema and model-path policies.
+    ///
+    /// Resolved paths are absolute without checking asset existence. This allows
+    /// loading configuration before downloading models. Absolute asset paths are
+    /// preserved; relative explicit base directories follow the current directory.
+    pub fn from_toml_file_with_options(
+        path: impl AsRef<Path>,
+        options: &ConfigLoadOptions,
+    ) -> Result<Self> {
         let path = path.as_ref();
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("failed to read config {}", path.display()))?;
-        Self::from_toml_str(&content)
-            .with_context(|| format!("failed to load config {}", path.display()))
+        let content = fs::read_to_string(path).map_err(|source| {
+            OcrError::config(
+                ConfigErrorKind::Io,
+                None,
+                format!("failed to read config {}", path.display()),
+            )
+            .with_source(source)
+        })?;
+        let mut config = Self::parse_toml(&content, options.parse_mode)
+            .with_context(|| format!("failed to load config {}", path.display()))?;
+        match &options.model_path_base {
+            ModelPathBase::AsProvided => {}
+            ModelPathBase::WorkingDirectory => config.resolve_model_paths(".")?,
+            ModelPathBase::ConfigDirectory => {
+                config.resolve_model_paths(
+                    path.parent()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or(Path::new(".")),
+                )?;
+            }
+            ModelPathBase::Directory(base) => config.resolve_model_paths(base)?,
+        }
+        Ok(config)
     }
 
     /// Parses and validates a TOML configuration string.
@@ -62,8 +221,37 @@ impl RapidOcrConfig {
     /// Legacy top-level `use_det`, `use_cls`, and `use_rec` fields are accepted
     /// and mapped into the nested [`PipelineConfig`].
     pub fn from_toml_str(content: &str) -> Result<Self> {
-        let mut parsed: RapidOcrConfigFile =
-            toml::from_str(content).context("failed to parse config TOML")?;
+        Self::parse_toml(content, ConfigParseMode::Compatible)
+    }
+
+    /// Parses TOML strictly, rejecting unknown fields at every configuration level.
+    ///
+    /// Legacy top-level flags remain accepted. If a flag is also explicitly
+    /// present in `[pipeline]`, both values must agree. Paths remain as written.
+    pub fn from_toml_str_strict(content: &str) -> Result<Self> {
+        Self::parse_toml(content, ConfigParseMode::Strict)
+    }
+
+    /// Parses TOML strictly and resolves all relative model/dictionary paths
+    /// against an explicit directory, without requiring the assets to exist.
+    pub fn from_toml_str_with_base(content: &str, base: impl AsRef<Path>) -> Result<Self> {
+        let mut config = Self::from_toml_str_strict(content)?;
+        config.resolve_model_paths(base)?;
+        Ok(config)
+    }
+
+    fn parse_toml(content: &str, mode: ConfigParseMode) -> Result<Self> {
+        if mode == ConfigParseMode::Strict {
+            let value: toml::Value = toml::from_str(content).map_err(|source| {
+                OcrError::config(ConfigErrorKind::Parse, None, "failed to parse config TOML")
+                    .with_source(source)
+            })?;
+            validate_strict_schema(&value)?;
+        }
+        let mut parsed: RapidOcrConfigFile = toml::from_str(content).map_err(|source| {
+            OcrError::config(ConfigErrorKind::Parse, None, "failed to parse config TOML")
+                .with_source(source)
+        })?;
 
         if let Some(use_det) = parsed.use_det {
             parsed.cfg.pipeline.use_det = use_det;
@@ -79,22 +267,82 @@ impl RapidOcrConfig {
         Ok(parsed.cfg)
     }
 
+    /// Resolves all configured model and dictionary paths against `base`.
+    ///
+    /// Relative bases follow the current directory. Absolute asset paths are
+    /// unchanged, and missing assets are allowed. No changes are applied if any
+    /// path fails resolution; disabled stages are resolved as well.
+    pub fn resolve_model_paths(&mut self, base: impl AsRef<Path>) -> Result<()> {
+        let base = absolute_base(base.as_ref())?;
+        let det = self
+            .det
+            .as_ref()
+            .map(|cfg| resolve_path(&cfg.model_path, &base, "det.model_path"))
+            .transpose()?;
+        let cls = self
+            .cls
+            .as_ref()
+            .map(|cfg| resolve_path(&cfg.model_path, &base, "cls.model_path"))
+            .transpose()?;
+        let rec = self
+            .rec
+            .as_ref()
+            .map(|cfg| -> Result<(PathBuf, PathBuf)> {
+                Ok((
+                    resolve_path(&cfg.model_path, &base, "rec.model_path")?,
+                    resolve_path(&cfg.dict_path, &base, "rec.dict_path")?,
+                ))
+            })
+            .transpose()?;
+        if let (Some(cfg), Some(path)) = (&mut self.det, det) {
+            cfg.model_path = path;
+        }
+        if let (Some(cfg), Some(path)) = (&mut self.cls, cls) {
+            cfg.model_path = path;
+        }
+        if let (Some(cfg), Some((model, dict))) = (&mut self.rec, rec) {
+            cfg.model_path = model;
+            cfg.dict_path = dict;
+        }
+        Ok(())
+    }
+
     /// Writes this configuration as pretty TOML after validation.
     pub fn write_toml_file(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         self.validate().context("invalid OCR config")?;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|source| {
+                OcrError::config(
+                    ConfigErrorKind::Io,
+                    None,
+                    format!("failed to create config dir {}", parent.display()),
+                )
+                .with_source(source)
+            })?;
         }
         let content = self.to_toml_string()?;
-        fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
+        fs::write(path, content).map_err(|source| {
+            OcrError::config(
+                ConfigErrorKind::Io,
+                None,
+                format!("failed to write {}", path.display()),
+            )
+            .with_source(source)
+        })
     }
 
     /// Serializes this configuration as pretty TOML after validation.
     pub fn to_toml_string(&self) -> Result<String> {
         self.validate().context("invalid OCR config")?;
-        toml::to_string_pretty(self).context("failed to serialize config")
+        toml::to_string_pretty(self).map_err(|source| {
+            OcrError::config(
+                ConfigErrorKind::Serialization,
+                None,
+                "failed to serialize config",
+            )
+            .with_source(source)
+        })
     }
 
     /// Validates field ranges and enabled-stage requirements.
@@ -110,26 +358,33 @@ impl RapidOcrConfig {
         );
         ensure!(self.min_height > 0, "min_height must be greater than 0");
         ensure!(
-            self.width_height_ratio == -1.0 || self.width_height_ratio > 0.0,
-            "width_height_ratio must be positive or -1"
+            self.width_height_ratio == -1.0
+                || (self.width_height_ratio.is_finite() && self.width_height_ratio > 0.0),
+            "width_height_ratio must be finite and positive or -1"
         );
 
         if self.pipeline.use_det {
             self.det
                 .as_ref()
-                .context("pipeline.use_det is true but [det] config is missing")?
+                .ok_or_else(|| {
+                    OcrError::invalid_config("pipeline.use_det is true but [det] config is missing")
+                })?
                 .validate()?;
         }
         if self.pipeline.use_cls {
             self.cls
                 .as_ref()
-                .context("pipeline.use_cls is true but [cls] config is missing")?
+                .ok_or_else(|| {
+                    OcrError::invalid_config("pipeline.use_cls is true but [cls] config is missing")
+                })?
                 .validate()?;
         }
         if self.pipeline.use_rec {
             self.rec
                 .as_ref()
-                .context("pipeline.use_rec is true but [rec] config is missing")?
+                .ok_or_else(|| {
+                    OcrError::invalid_config("pipeline.use_rec is true but [rec] config is missing")
+                })?
                 .validate()?;
         }
 
@@ -151,6 +406,7 @@ impl RapidOcrConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 /// ONNX Runtime session resource configuration shared by all enabled stages.
 pub struct InferenceOptions {
     /// Number of threads used to parallelize execution within an operator.
@@ -167,6 +423,41 @@ pub struct InferenceOptions {
 }
 
 impl InferenceOptions {
+    /// Returns the default inference options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a copy using `intra_threads` for intra-operator execution.
+    pub fn with_intra_threads(mut self, intra_threads: usize) -> Self {
+        self.intra_threads = intra_threads;
+        self
+    }
+
+    /// Returns a copy using `inter_threads` for inter-operator execution.
+    pub fn with_inter_threads(mut self, inter_threads: usize) -> Self {
+        self.inter_threads = inter_threads;
+        self
+    }
+
+    /// Returns a copy with parallel graph execution enabled or disabled.
+    pub fn with_parallel_execution(mut self, parallel_execution: bool) -> Self {
+        self.parallel_execution = parallel_execution;
+        self
+    }
+
+    /// Returns a copy with the CPU arena allocator enabled or disabled.
+    pub fn with_cpu_mem_arena(mut self, enable_cpu_mem_arena: bool) -> Self {
+        self.enable_cpu_mem_arena = enable_cpu_mem_arena;
+        self
+    }
+
+    /// Returns a copy using the selected execution provider.
+    pub fn with_execution_provider(mut self, execution_provider: ExecutionProvider) -> Self {
+        self.execution_provider = execution_provider;
+        self
+    }
+
     /// Validates ONNX Runtime thread limits.
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -211,6 +502,7 @@ impl Default for InferenceOptions {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 /// ONNX Runtime execution provider selection.
 pub enum ExecutionProvider {
     /// Use the default CPU execution provider.
@@ -221,6 +513,7 @@ pub enum ExecutionProvider {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 /// Pipeline stage switches.
 pub struct PipelineConfig {
     /// Enables text box detection.
@@ -232,6 +525,15 @@ pub struct PipelineConfig {
 }
 
 impl PipelineConfig {
+    /// Creates an explicit set of pipeline stage switches.
+    pub const fn new(use_det: bool, use_cls: bool, use_rec: bool) -> Self {
+        Self {
+            use_det,
+            use_cls,
+            use_rec,
+        }
+    }
+
     /// Enables detection, classification, and recognition.
     pub const fn full() -> Self {
         Self {
@@ -271,10 +573,12 @@ impl PipelineConfig {
     /// Validates stage combinations.
     pub fn validate(&self) -> Result<()> {
         if !self.use_det && !self.use_rec {
-            bail!("at least one of pipeline.use_det or pipeline.use_rec must be true");
+            return Err(OcrError::invalid_config(
+                "at least one of pipeline.use_det or pipeline.use_rec must be true",
+            ));
         }
         if self.use_cls && !self.use_rec {
-            bail!("pipeline.use_cls requires pipeline.use_rec because cls only rotates recognition crops");
+            return Err(OcrError::invalid_config("pipeline.use_cls requires pipeline.use_rec because cls only rotates recognition crops"));
         }
         Ok(())
     }
@@ -287,6 +591,7 @@ impl Default for PipelineConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 /// Detection-stage model and postprocessing configuration.
 pub struct DetConfig {
     /// ONNX detection model path.
@@ -315,6 +620,44 @@ pub struct DetConfig {
 }
 
 impl DetConfig {
+    /// Creates a detection configuration.
+    ///
+    /// Detector input resource limits use [`DetInputLimits::default`]. Future
+    /// fields added to this type will also receive backward-compatible defaults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        model_path: impl Into<PathBuf>,
+        limit_side_len: u32,
+        limit_type: LimitType,
+        mean: [f32; 3],
+        std: [f32; 3],
+        thresh: f32,
+        box_thresh: f32,
+        max_candidates: usize,
+        unclip_ratio: f32,
+        min_size: u32,
+    ) -> Self {
+        Self {
+            model_path: model_path.into(),
+            limit_side_len,
+            limit_type,
+            input_limits: DetInputLimits::default(),
+            mean,
+            std,
+            thresh,
+            box_thresh,
+            max_candidates,
+            unclip_ratio,
+            min_size,
+        }
+    }
+
+    /// Returns a copy using the supplied detector input resource limits.
+    pub fn with_input_limits(mut self, input_limits: DetInputLimits) -> Self {
+        self.input_limits = input_limits;
+        self
+    }
+
     /// Validates model paths, numeric ranges, and normalization parameters.
     pub fn validate(&self) -> Result<()> {
         ensure_non_empty_path(&self.model_path, "det.model_path")?;
@@ -344,6 +687,7 @@ impl DetConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 /// Side selected by detector resize limiting.
 pub enum LimitType {
     /// Limit the minimum side.
@@ -358,18 +702,32 @@ pub enum LimitType {
 /// can reject oversized detector inputs or explicitly opt into unrestricted resizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct DetInputLimits {
     /// Maximum detector input side after 32-pixel alignment, or no side limit.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(with = "optional_limit")]
     pub max_side_len: Option<u32>,
     /// Maximum detector input pixel count after 32-pixel alignment, or no pixel limit.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(with = "optional_limit")]
     pub max_pixels: Option<u64>,
     /// Behavior when the resize requested by [`DetConfig::limit_side_len`] exceeds a limit.
     pub overflow_behavior: DetOverflowBehavior,
 }
 
 impl DetInputLimits {
+    /// Creates an explicit detector input resource policy.
+    pub const fn new(
+        max_side_len: Option<u32>,
+        max_pixels: Option<u64>,
+        overflow_behavior: DetOverflowBehavior,
+    ) -> Self {
+        Self {
+            max_side_len,
+            max_pixels,
+            overflow_behavior,
+        }
+    }
+
     /// Validates limits against the detector's required 32-pixel alignment.
     pub fn validate(&self) -> Result<()> {
         if let Some(max_side_len) = self.max_side_len {
@@ -410,6 +768,7 @@ impl Default for DetInputLimits {
 /// Behavior when detector preprocessing would exceed configured resource limits.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum DetOverflowBehavior {
     /// Preserve the image aspect ratio while shrinking it into the configured limits.
     #[default]
@@ -421,6 +780,7 @@ pub enum DetOverflowBehavior {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 /// Recognition-stage model configuration.
 pub struct RecConfig {
     /// ONNX recognition model path.
@@ -431,20 +791,120 @@ pub struct RecConfig {
     pub image_shape: [usize; 3],
     /// Maximum number of crops processed per inference call.
     pub batch_size: usize,
+    /// Return CTC token alignment and estimated selection cells with each line.
+    ///
+    /// Disabled by default. Tokens retain UTF-8 text ranges, including spaces
+    /// and dictionary entries containing multiple Unicode code points. Their
+    /// coordinates estimate selection boundaries, not precise glyph bounds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_tokens: bool,
+    /// Resource limits checked before allocating each recognition input batch.
+    #[serde(default)]
+    pub input_limits: RecInputLimits,
 }
 
 impl RecConfig {
+    /// Creates a recognition-stage configuration.
+    pub fn new(
+        model_path: impl Into<PathBuf>,
+        dict_path: impl Into<PathBuf>,
+        image_shape: [usize; 3],
+        batch_size: usize,
+    ) -> Self {
+        Self {
+            model_path: model_path.into(),
+            dict_path: dict_path.into(),
+            image_shape,
+            batch_size,
+            return_tokens: false,
+            input_limits: RecInputLimits::default(),
+        }
+    }
+
+    /// Returns a copy using explicit recognition input resource limits.
+    pub fn with_input_limits(mut self, input_limits: RecInputLimits) -> Self {
+        self.input_limits = input_limits;
+        self
+    }
+
+    /// Enables or disables CTC token alignment and estimated selection cells.
+    pub fn with_return_tokens(mut self, return_tokens: bool) -> Self {
+        self.return_tokens = return_tokens;
+        self
+    }
+
     /// Validates model paths, input shape, and batch size.
     pub fn validate(&self) -> Result<()> {
         ensure_non_empty_path(&self.model_path, "rec.model_path")?;
         ensure_non_empty_path(&self.dict_path, "rec.dict_path")?;
         ensure_image_shape(self.image_shape, "rec.image_shape")?;
         ensure!(self.batch_size > 0, "rec.batch_size must be greater than 0");
+        self.input_limits.validate(self.image_shape)?;
         Ok(())
     }
 }
 
+/// Limits for recognition batches with dynamically padded widths.
+///
+/// Oversized requests return an error before tensor allocation. Tiling long
+/// text lines remains the caller's responsibility; inputs are not truncated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct RecInputLimits {
+    /// Maximum padded width of one crop, or no width limit.
+    #[serde(with = "optional_limit")]
+    pub max_width: Option<u32>,
+    /// Maximum sum of padded crop pixels in one batch, excluding channels.
+    #[serde(with = "optional_limit")]
+    pub max_batch_pixels: Option<u64>,
+}
+
+impl RecInputLimits {
+    /// Creates an explicit recognition input resource policy.
+    pub const fn new(max_width: Option<u32>, max_batch_pixels: Option<u64>) -> Self {
+        Self {
+            max_width,
+            max_batch_pixels,
+        }
+    }
+
+    /// Disables configurable limits. Tensor arithmetic is still checked.
+    pub const fn unrestricted() -> Self {
+        Self {
+            max_width: None,
+            max_batch_pixels: None,
+        }
+    }
+
+    fn validate(&self, shape: [usize; 3]) -> Result<()> {
+        if let Some(max_width) = self.max_width {
+            ensure!(
+                u64::from(max_width) >= shape[2] as u64,
+                "rec.input_limits.max_width must be at least rec.image_shape[2]"
+            );
+        }
+        if let Some(max_batch_pixels) = self.max_batch_pixels {
+            ensure!(
+                max_batch_pixels >= shape[1] as u64 * shape[2] as u64,
+                "rec.input_limits.max_batch_pixels must fit at least one configured crop"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Default for RecInputLimits {
+    fn default() -> Self {
+        Self {
+            max_width: Some(4096),
+            max_batch_pixels: Some(2 * 1024 * 1024),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 /// Text-line orientation classifier configuration.
 pub struct ClsConfig {
     /// ONNX classification model path.
@@ -460,6 +920,23 @@ pub struct ClsConfig {
 }
 
 impl ClsConfig {
+    /// Creates a text-line orientation classifier configuration.
+    pub fn new(
+        model_path: impl Into<PathBuf>,
+        image_shape: [usize; 3],
+        batch_size: usize,
+        thresh: f32,
+        labels: Vec<String>,
+    ) -> Self {
+        Self {
+            model_path: model_path.into(),
+            image_shape,
+            batch_size,
+            thresh,
+            labels,
+        }
+    }
+
     /// Validates model path, input shape, batch size, threshold, and labels.
     pub fn validate(&self) -> Result<()> {
         ensure_non_empty_path(&self.model_path, "cls.model_path")?;
@@ -481,6 +958,230 @@ struct RapidOcrConfigFile {
     use_cls: Option<bool>,
     #[serde(default)]
     use_rec: Option<bool>,
+}
+
+// Keep these field lists in sync with the serializable configuration types.
+// Checking the TOML tree also catches unknown fields in disabled stages and
+// avoids serde's flatten/deny_unknown_fields interaction with legacy flags.
+fn validate_strict_schema(value: &toml::Value) -> Result<()> {
+    check_table_fields(
+        value,
+        "",
+        &[
+            "pipeline",
+            "inference",
+            "text_score",
+            "min_side_len",
+            "max_side_len",
+            "min_height",
+            "width_height_ratio",
+            "det",
+            "cls",
+            "rec",
+            "use_det",
+            "use_cls",
+            "use_rec",
+        ],
+    )?;
+    for (name, fields) in [
+        ("pipeline", &["use_det", "use_cls", "use_rec"][..]),
+        (
+            "inference",
+            &[
+                "intra_threads",
+                "inter_threads",
+                "parallel_execution",
+                "enable_cpu_mem_arena",
+                "execution_provider",
+            ][..],
+        ),
+        (
+            "det",
+            &[
+                "model_path",
+                "limit_side_len",
+                "limit_type",
+                "input_limits",
+                "mean",
+                "std",
+                "thresh",
+                "box_thresh",
+                "max_candidates",
+                "unclip_ratio",
+                "min_size",
+            ][..],
+        ),
+        (
+            "cls",
+            &[
+                "model_path",
+                "image_shape",
+                "batch_size",
+                "thresh",
+                "labels",
+            ][..],
+        ),
+        (
+            "rec",
+            &[
+                "model_path",
+                "dict_path",
+                "image_shape",
+                "batch_size",
+                "return_tokens",
+                "input_limits",
+            ][..],
+        ),
+    ] {
+        if let Some(section) = value.get(name) {
+            check_table_fields(section, name, fields)?;
+        }
+    }
+    for (stage, fields) in [
+        (
+            "det",
+            &["max_side_len", "max_pixels", "overflow_behavior"][..],
+        ),
+        ("rec", &["max_width", "max_batch_pixels"][..]),
+    ] {
+        if let Some(limits) = value
+            .get(stage)
+            .and_then(|section| section.get("input_limits"))
+        {
+            check_table_fields(limits, &format!("{stage}.input_limits"), fields)?;
+        }
+    }
+    for name in ["use_det", "use_cls", "use_rec"] {
+        let legacy = value.get(name).and_then(toml::Value::as_bool);
+        let nested = value
+            .get("pipeline")
+            .and_then(|pipeline| pipeline.get(name))
+            .and_then(toml::Value::as_bool);
+        if let (Some(legacy), Some(nested)) = (legacy, nested) {
+            if legacy != nested {
+                return Err(OcrError::config(
+                    ConfigErrorKind::ConflictingField,
+                    Some(format!("pipeline.{name}")),
+                    format!("conflicting {name}={legacy} and pipeline.{name}={nested}; use one spelling or equal values"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_table_fields(value: &toml::Value, prefix: &str, allowed: &[&str]) -> Result<()> {
+    if let Some(table) = value.as_table() {
+        for key in table.keys() {
+            if !allowed.contains(&key.as_str()) {
+                let field = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                return Err(OcrError::config(
+                    ConfigErrorKind::UnknownField,
+                    Some(field.clone()),
+                    format!("unknown configuration field {field:?}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn absolute_base(base: &Path) -> Result<PathBuf> {
+    if base.as_os_str().is_empty() {
+        return Err(OcrError::config(
+            ConfigErrorKind::PathResolution,
+            None,
+            "model path base must not be empty",
+        ));
+    }
+    if base.is_absolute() {
+        return Ok(base.to_path_buf());
+    }
+    reject_ambiguous_relative_path(base, None)?;
+    std::env::current_dir()
+        .map(|cwd| cwd.join(base))
+        .map_err(|source| {
+            OcrError::config(
+                ConfigErrorKind::PathResolution,
+                None,
+                "failed to determine working directory for model path resolution",
+            )
+            .with_source(source)
+        })
+}
+
+fn resolve_path(path: &Path, base: &Path, field: &str) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(OcrError::config(
+            ConfigErrorKind::PathResolution,
+            Some(field.to_owned()),
+            format!("{field} must not be empty"),
+        ));
+    }
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    reject_ambiguous_relative_path(path, Some(field))?;
+    Ok(base.join(path))
+}
+
+fn reject_ambiguous_relative_path(path: &Path, field: Option<&str>) -> Result<()> {
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    }) {
+        return Err(OcrError::config(
+            ConfigErrorKind::PathResolution,
+            field.map(str::to_owned),
+            format!(
+                "path {} must be absolute or relative without a drive/root prefix",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// TOML has no null value. Omitting a disabled limit would restore the safe
+// default on deserialization, so encode an explicit opt-out as "unlimited".
+mod optional_limit {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Option<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => value.serialize(serializer),
+            None => serializer.serialize_str("unlimited"),
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Limit<T> {
+            Value(T),
+            Text(String),
+            Null(()),
+        }
+        match Limit::<T>::deserialize(deserializer)? {
+            Limit::Value(value) => Ok(Some(value)),
+            Limit::Text(text) if text == "unlimited" => Ok(None),
+            Limit::Null(()) => Ok(None),
+            Limit::Text(_) => Err(serde::de::Error::custom(
+                "expected a positive limit or \"unlimited\"",
+            )),
+        }
+    }
 }
 
 fn ensure_non_empty_path(path: &Path, label: &str) -> Result<()> {
@@ -507,12 +1208,67 @@ fn ensure_image_shape(shape: [usize; 3], label: &str) -> Result<()> {
     ensure!(shape[0] == 3, "{label}[0] must be 3 channels");
     ensure!(shape[1] > 0, "{label}[1] must be greater than 0");
     ensure!(shape[2] > 0, "{label}[2] must be greater than 0");
+    ensure!(
+        shape[1] <= u32::MAX as usize && shape[2] <= u32::MAX as usize,
+        "{label} height and width must fit in a 32-bit image dimension"
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_output_defaults_to_disabled_and_round_trips_in_strict_toml() {
+        let mut config = RapidOcrConfig::ppocr_v6_small("models");
+        let legacy = config.to_toml_string().unwrap();
+        assert!(!legacy.contains("return_tokens"));
+        let loaded = RapidOcrConfig::from_toml_str_strict(&legacy).unwrap();
+        assert!(!loaded.rec.unwrap().return_tokens);
+
+        config.rec.as_mut().unwrap().return_tokens = true;
+        let enabled = config.to_toml_string().unwrap();
+        let loaded = RapidOcrConfig::from_toml_str_strict(&enabled).unwrap();
+        assert!(loaded.rec.unwrap().return_tokens);
+    }
+
+    #[test]
+    fn nullable_json_limits_remain_compatible() {
+        let limits: DetInputLimits = serde_json::from_str(
+            r#"{"max_side_len":null,"max_pixels":4194304,"overflow_behavior":"downscale"}"#,
+        )
+        .unwrap();
+        assert_eq!(limits.max_side_len, None);
+        assert_eq!(limits.max_pixels, Some(4194304));
+    }
+
+    #[test]
+    fn disabled_resource_limits_survive_toml_roundtrip() {
+        let mut config = RapidOcrConfig::ppocr_v6_small("models");
+        config.det.as_mut().unwrap().input_limits.max_side_len = None;
+        config.rec.as_mut().unwrap().input_limits = RecInputLimits::unrestricted();
+        let content = config.to_toml_string().unwrap();
+        let loaded = RapidOcrConfig::from_toml_str(&content).unwrap();
+        assert_eq!(loaded.det.unwrap().input_limits.max_side_len, None);
+        assert_eq!(
+            loaded.rec.unwrap().input_limits,
+            RecInputLimits::unrestricted()
+        );
+    }
+
+    #[test]
+    fn legacy_recognition_config_receives_safe_input_limits() {
+        let mut config = RapidOcrConfig::ppocr_v6_small("models");
+        config.rec.as_mut().unwrap().input_limits = RecInputLimits::unrestricted();
+        let content = config.to_toml_string().unwrap();
+        let content = content.replace(
+            "\n[rec.input_limits]\nmax_width = \"unlimited\"\nmax_batch_pixels = \"unlimited\"\n",
+            "",
+        );
+        let loaded = RapidOcrConfig::from_toml_str(&content).unwrap();
+        assert_eq!(loaded.rec.unwrap().input_limits, RecInputLimits::default());
+    }
 
     #[test]
     fn config_toml_roundtrip_preserves_default_paths_and_flags() {
@@ -587,11 +1343,8 @@ mod tests {
 
     #[test]
     fn config_validation_rejects_cls_without_rec() {
-        let cfg = RapidOcrConfig::ppocr_v6_small("models").with_pipeline(PipelineConfig {
-            use_det: true,
-            use_cls: true,
-            use_rec: false,
-        });
+        let cfg = RapidOcrConfig::ppocr_v6_small("models")
+            .with_pipeline(PipelineConfig::new(true, true, false));
 
         let err = cfg.validate().unwrap_err().to_string();
 

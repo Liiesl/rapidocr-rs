@@ -19,18 +19,20 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, Result};
 use image::RgbImage;
-use ort::environment::Environment;
 use thiserror::Error;
 
 use crate::{
+    build_lines,
     cancellation::{is_cancelled_error, OcrCancellationToken},
     config::{InferenceOptions, RapidOcrConfig},
     detect_and_crop,
     det::TextDetector,
+    error::{OcrError, OcrResult, ResultExt, RuntimeErrorKind},
+    image_ops::CropTransform,
     rec::TextRecognizer,
-    types::{OcrLine, Quad},
+    types::OcrLine,
+    DetPreprocess, OcrRuntime,
 };
 
 /// How long workers wait for the next job before checking shutdown; keeps a
@@ -54,7 +56,7 @@ pub enum PipelineError {
     Cancelled,
     /// OCR execution failed.
     #[error(transparent)]
-    Ocr(#[from] anyhow::Error),
+    Ocr(#[from] OcrError),
 }
 
 /// A single submitted run: `run` is the caller's index, `image` the stitched
@@ -64,11 +66,13 @@ struct DetJob {
     image: RgbImage,
 }
 
+type DetectedBatch = (Vec<OcrLine>, Vec<RgbImage>, Option<Vec<CropTransform>>);
+
 /// Detection output flowing from a detection worker to the recognition
-/// worker: boxes in the canvas's space plus the crops to recognize.
+/// worker: lines in the canvas's space plus the crops to recognize.
 struct RecJob {
     run: usize,
-    result: Result<(Vec<Quad>, Vec<RgbImage>)>,
+    result: OcrResult<DetectedBatch>,
 }
 
 #[derive(Default)]
@@ -92,8 +96,8 @@ struct PipelineState {
 pub struct DetRecPipeline {
     det_tx: Vec<SyncSender<DetJob>>,
     next_worker: std::sync::atomic::AtomicUsize,
-    results: Mutex<Receiver<(usize, Result<Vec<OcrLine>>)>>,
-    ordered_buffer: Mutex<BTreeMap<usize, Result<Vec<OcrLine>>>>,
+    results: Mutex<Receiver<(usize, OcrResult<Vec<OcrLine>>)>>,
+    ordered_buffer: Mutex<BTreeMap<usize, OcrResult<Vec<OcrLine>>>>,
     next_ordered: std::sync::atomic::AtomicUsize,
     state: Arc<PipelineState>,
     cancellation: OcrCancellationToken,
@@ -111,42 +115,48 @@ impl DetRecPipeline {
         rec_inference: InferenceOptions,
         det_workers: usize,
     ) -> Result<Self, PipelineError> {
-        Self::new_with_env(
+        let runtime = OcrRuntime::new()?;
+        Self::new_with_runtime(
             cfg,
             det_inference,
             rec_inference,
             det_workers,
-            crate::default_environment()?,
+            &runtime,
         )
     }
 
-    /// Builds the pipeline using an existing ONNX Runtime environment.
+    /// Builds the pipeline using an explicitly initialized, shared runtime.
     ///
-    /// `ort` allows only one environment per process, so applications that also
-    /// create sessions outside this crate should share theirs here.
-    pub fn new_with_env(
+    /// Applications that already own an ONNX Runtime environment should pass
+    /// an [`OcrRuntime`] created with [`OcrRuntime::from_environment`] here so
+    /// every session in the process shares it.
+    pub fn new_with_runtime(
         cfg: &RapidOcrConfig,
         det_inference: InferenceOptions,
         rec_inference: InferenceOptions,
         det_workers: usize,
-        environment: &Environment,
+        runtime: &OcrRuntime,
     ) -> Result<Self, PipelineError> {
         if det_workers == 0 {
-            return Err(anyhow!("det_workers must be greater than zero").into());
+            return Err(OcrError::invalid_config("det_workers must be greater than zero").into());
         }
         if cfg.pipeline.use_cls {
-            return Err(anyhow!("DetRecPipeline does not support the classifier stage").into());
+            return Err(
+                OcrError::invalid_config("DetRecPipeline does not support the classifier stage")
+                    .into(),
+            );
         }
-        let det_cfg = cfg
-            .det
-            .clone()
-            .ok_or_else(|| anyhow!("pipeline.use_det is true but [det] config is missing"))?;
-        let rec_cfg = cfg
-            .rec
-            .clone()
-            .ok_or_else(|| anyhow!("pipeline.use_rec is true but [rec] config is missing"))?;
+        let det_cfg = cfg.det.clone().ok_or_else(|| {
+            OcrError::invalid_config("pipeline.use_det is true but [det] config is missing")
+        })?;
+        let rec_cfg = cfg.rec.clone().ok_or_else(|| {
+            OcrError::invalid_config("pipeline.use_rec is true but [rec] config is missing")
+        })?;
         if !cfg.pipeline.use_det || !cfg.pipeline.use_rec {
-            return Err(anyhow!("DetRecPipeline requires both detection and recognition").into());
+            return Err(OcrError::invalid_config(
+                "DetRecPipeline requires both detection and recognition",
+            )
+            .into());
         }
         det_inference.validate()?;
         rec_inference.validate()?;
@@ -155,6 +165,7 @@ impl DetRecPipeline {
         let cancellation = OcrCancellationToken::new();
         let (rec_tx, rec_rx) = mpsc::sync_channel(DET_QUEUE_CAPACITY);
         let (results_tx, results_rx) = mpsc::sync_channel(DET_QUEUE_CAPACITY);
+        let return_tokens = rec_cfg.return_tokens;
 
         let mut det_tx = Vec::with_capacity(det_workers);
         for i in 0..det_workers {
@@ -162,24 +173,20 @@ impl DetRecPipeline {
             let (rec_tx, results_tx) = (rec_tx.clone(), results_tx.clone());
             let (state, cancellation) = (Arc::clone(&state), cancellation.clone());
             let (worker_tx, det_rx) = mpsc::sync_channel(DET_QUEUE_CAPACITY);
-            let pre = crate::DetPreprocess::from(cfg);
-            let environment = Environment::clone(environment);
+            let pre = DetPreprocess::from(cfg);
+            let runtime = runtime.clone();
             thread::Builder::new()
                 .name(format!("rapidocr-det-{i}"))
                 .spawn(move || {
-                    let mut detector =
-                        match TextDetector::new(det_cfg, det_inference, &environment) {
-                            Ok(detector) => detector,
-                            Err(error) => {
-                                let _ = results_tx.send((
-                                    0,
-                                    Err(anyhow!(
-                                        "failed to initialize detection worker {i}: {error}"
-                                    )),
-                                ));
-                                return;
-                            }
-                        };
+                    let mut detector = match TextDetector::new(det_cfg, det_inference, Some(&runtime))
+                        .context(format!("failed to initialize detection worker {i}"))
+                    {
+                        Ok(detector) => detector,
+                        Err(error) => {
+                            let _ = results_tx.send((0, Err(error)));
+                            return;
+                        }
+                    };
                     det_worker_main(
                         &mut detector,
                         &pre,
@@ -188,29 +195,33 @@ impl DetRecPipeline {
                         results_tx,
                         &state,
                         &cancellation,
+                        return_tokens,
                     );
                 })
-                .map_err(|error| PipelineError::Ocr(error.into()))?;
+                .map_err(|source| {
+                    OcrError::runtime(
+                        RuntimeErrorKind::WorkerSpawn,
+                        "failed to spawn OCR detection worker",
+                    )
+                    .with_source(source)
+                })?;
             det_tx.push(worker_tx);
         }
 
         let worker_state = Arc::clone(&state);
         let worker_cancellation = cancellation.clone();
         let text_score = cfg.text_score;
-        let environment = Environment::clone(environment);
+        let runtime = runtime.clone();
         thread::Builder::new()
             .name("rapidocr-rec".to_string())
             .spawn(move || {
                 let mut recognizer =
-                    match TextRecognizer::new(rec_cfg, rec_inference, &environment) {
+                    match TextRecognizer::new(rec_cfg, rec_inference, Some(&runtime))
+                        .context("failed to initialize recognition worker")
+                    {
                         Ok(recognizer) => recognizer,
                         Err(error) => {
-                            let _ = results_tx.send((
-                                0,
-                                Err(anyhow!(
-                                    "failed to initialize recognition worker: {error}"
-                                )),
-                            ));
+                            let _ = results_tx.send((0, Err(error)));
                             return;
                         }
                     };
@@ -223,7 +234,13 @@ impl DetRecPipeline {
                     &worker_cancellation,
                 );
             })
-            .map_err(|error| PipelineError::Ocr(error.into()))?;
+            .map_err(|source| {
+                OcrError::runtime(
+                    RuntimeErrorKind::WorkerSpawn,
+                    "failed to spawn OCR recognition worker",
+                )
+                .with_source(source)
+            })?;
 
         Ok(Self {
             det_tx,
@@ -257,10 +274,12 @@ impl DetRecPipeline {
     /// Ordering is done handle-side on unordered completions so a missing
     /// fallback index does not stall later runs.
     pub fn recv(&self) -> Result<(usize, Vec<OcrLine>), PipelineError> {
-        let mut buffer = self
-            .ordered_buffer
-            .lock()
-            .map_err(|_| PipelineError::Ocr(anyhow!("pipeline ordered buffer poisoned")))?;
+        let mut buffer = self.ordered_buffer.lock().map_err(|_| {
+            PipelineError::Ocr(OcrError::runtime(
+                RuntimeErrorKind::Execution,
+                "pipeline ordered buffer poisoned",
+            ))
+        })?;
         loop {
             let next = self.next_ordered.load(Ordering::Acquire);
             if let Some(result) = buffer.remove(&next) {
@@ -278,12 +297,15 @@ impl DetRecPipeline {
             // Need another unordered completion.
             let (run, result) = {
                 let receiver = self.results.lock().map_err(|_| {
-                    PipelineError::Ocr(anyhow!("pipeline results lock poisoned"))
+                    PipelineError::Ocr(OcrError::runtime(
+                        RuntimeErrorKind::Execution,
+                        "pipeline results lock poisoned",
+                    ))
                 })?;
                 match receiver.recv() {
                     Ok(v) => v,
                     Err(_) if self.state.shutdown.load(Ordering::Acquire) => {
-                        return Err(PipelineError::Cancelled)
+                        return Err(PipelineError::Cancelled);
                     }
                     Err(_) => return Err(PipelineError::WorkerStopped),
                 }
@@ -301,7 +323,10 @@ impl DetRecPipeline {
         // that arrived via `recv` interleaving — but `recv_unordered` callers
         // never mix with `recv`, so just pull directly.
         let receiver = self.results.lock().map_err(|_| {
-            PipelineError::Ocr(anyhow!("pipeline results lock poisoned"))
+            PipelineError::Ocr(OcrError::runtime(
+                RuntimeErrorKind::Execution,
+                "pipeline results lock poisoned",
+            ))
         })?;
         match receiver.recv() {
             Ok((run, result)) => result
@@ -341,15 +366,16 @@ impl Drop for DetRecPipeline {
 }
 
 /// One detection worker: owns one detection session, detects and crops each
-/// queued canvas, and forwards boxes + crops to the recognition worker.
+/// queued canvas, and forwards lines + crops to the recognition worker.
 fn det_worker_main(
     detector: &mut TextDetector,
-    pre: &crate::DetPreprocess,
+    pre: &DetPreprocess,
     det_rx: Receiver<DetJob>,
     rec_tx: SyncSender<RecJob>,
-    results_tx: SyncSender<(usize, Result<Vec<OcrLine>>)>,
+    results_tx: SyncSender<(usize, OcrResult<Vec<OcrLine>>)>,
     state: &PipelineState,
     cancellation: &OcrCancellationToken,
+    return_tokens: bool,
 ) {
     loop {
         let job = match det_rx.recv_timeout(POLL_INTERVAL) {
@@ -368,19 +394,26 @@ fn det_worker_main(
         let run = job.run;
         eprintln!("[pipeline det {run}] starting detect");
         let result = catch_unwind(AssertUnwindSafe(|| {
-            detect_and_crop(detector, &job.image, pre, true, cancellation)
+            detect_and_crop(
+                detector,
+                &job.image,
+                pre,
+                true,
+                return_tokens,
+                cancellation,
+            )
         }));
         match result {
-            Ok(Ok((boxes, crops))) => {
+            Ok(Ok(batch)) => {
                 eprintln!(
                     "[pipeline det {run}] detected {} box(es), forwarding to rec",
-                    boxes.len()
+                    batch.lines.len()
                 );
                 let start = std::time::Instant::now();
                 if rec_tx
                     .send(RecJob {
                         run,
-                        result: Ok((boxes, crops)),
+                        result: Ok((batch.lines, batch.crops, batch.transforms)),
                     })
                     .is_err()
                 {
@@ -390,14 +423,17 @@ fn det_worker_main(
             }
             Ok(Err(error)) => {
                 let _ = rec_tx.send(RecJob {
-                    run: job.run,
+                    run,
                     result: Err(error),
                 });
             }
             Err(_) => {
                 let _ = results_tx.send((
-                    job.run,
-                    Err(anyhow!("detection worker panicked")),
+                    run,
+                    Err(OcrError::runtime(
+                        RuntimeErrorKind::WorkerPanic,
+                        "detection worker panicked",
+                    )),
                 ));
                 state.shutdown.store(true, Ordering::Release);
                 break;
@@ -415,7 +451,7 @@ fn rec_worker_main(
     recognizer: &mut TextRecognizer,
     text_score: f32,
     rec_rx: Receiver<RecJob>,
-    results_tx: SyncSender<(usize, Result<Vec<OcrLine>>)>,
+    results_tx: SyncSender<(usize, OcrResult<Vec<OcrLine>>)>,
     state: &PipelineState,
     cancellation: &OcrCancellationToken,
 ) {
@@ -435,19 +471,21 @@ fn rec_worker_main(
         }
         let start = std::time::Instant::now();
         let run = job.run;
-        let crop_count = job.result.as_ref().map(|(_, c)| c.len()).unwrap_or(0);
+        let crop_count = job.result.as_ref().map(|(_, c, _)| c.len()).unwrap_or(0);
         eprintln!("[pipeline rec {run}] received det output, recognizing {crop_count} crop(s)");
-        let lines = job.result.and_then(|(boxes, crops)| {
+        let lines = job.result.and_then(|(lines, crops, transforms)| {
             if crops.is_empty() {
                 return Ok(Vec::new());
             }
             let recognized = recognizer.recognize_timed(&crops, cancellation)?;
-            Ok(crate::build_lines(
-                boxes,
+            build_lines(
+                lines,
                 recognized.texts,
+                transforms.as_deref(),
                 text_score,
                 true,
-            ))
+                cancellation,
+            )
         });
         eprintln!("[pipeline rec {run}] recognize done in {:?}", start.elapsed());
         if results_tx.send((run, lines)).is_err() {
@@ -464,41 +502,31 @@ mod tests {
 
     fn app_style_config() -> RapidOcrConfig {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models");
-        let mut cfg = RapidOcrConfig {
-            pipeline: crate::config::PipelineConfig::without_cls(),
-            inference: InferenceOptions::default(),
-            text_score: 0.5,
-            min_side_len: 30,
-            max_side_len: 2000,
-            min_height: 30,
-            width_height_ratio: 8.0,
-            det: Some(crate::config::DetConfig {
-                model_path: model_dir.join("PP-OCRv6_det_tiny.onnx"),
-                limit_side_len: 736,
-                limit_type: crate::config::LimitType::Min,
-                mean: [0.5, 0.5, 0.5],
-                std: [0.5, 0.5, 0.5],
-                thresh: 0.3,
-                box_thresh: 0.5,
-                max_candidates: 1000,
-                unclip_ratio: 1.6,
-                min_size: 3,
-                input_limits: Default::default(),
-            }),
-            cls: None,
-            rec: Some(crate::config::RecConfig {
-                model_path: model_dir.join("korean_PP-OCRv5_rec_mobile.onnx"),
-                dict_path: model_dir.join("ppocrv5_korean_dict.txt"),
-                image_shape: [3, 48, 320],
-                batch_size: 6,
-            }),
-        };
-        cfg.inference = InferenceOptions {
-            intra_threads: 1,
-            inter_threads: 1,
-            parallel_execution: false,
-            ..Default::default()
-        };
+        let mut cfg = RapidOcrConfig::new(
+            Some(crate::config::DetConfig::new(
+                model_dir.join("PP-OCRv6_det_tiny.onnx"),
+                736,
+                crate::config::LimitType::Min,
+                [0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                0.3,
+                0.5,
+                1000,
+                1.6,
+                3,
+            )),
+            None,
+            Some(crate::config::RecConfig::new(
+                model_dir.join("korean_PP-OCRv5_rec_mobile.onnx"),
+                model_dir.join("ppocrv5_korean_dict.txt"),
+                [3, 48, 320],
+                6,
+            )),
+        );
+        cfg.inference = InferenceOptions::new()
+            .with_intra_threads(1)
+            .with_inter_threads(1)
+            .with_parallel_execution(false);
         cfg
     }
 

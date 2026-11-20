@@ -1,15 +1,14 @@
 use std::time::Instant;
 
-use anyhow::{Context, Result};
-use ort::environment::Environment;
-
 use crate::{
     cancellation::OcrCancellationToken,
     config::{DetConfig, InferenceOptions, LimitType},
-    db_postprocess::{DbPostProcess, DbPostProcessConfig},
+    db_postprocess::{DbPostProcess, DbPostProcessConfig, DetCandidate},
+    error::{OcrResult as Result, ResultExt},
     image_ops::{resize_to_multiple_for_det, rgb_to_nchw},
     inference::OnnxSession,
-    types::{OcrTimings, Quad},
+    types::OcrTimings,
+    OcrRuntime,
 };
 
 pub(crate) struct TextDetector {
@@ -22,16 +21,22 @@ impl TextDetector {
     pub(crate) fn new(
         cfg: DetConfig,
         inference: InferenceOptions,
-        environment: &Environment,
+        runtime: Option<&OcrRuntime>,
     ) -> Result<Self> {
         cfg.validate().context("invalid detection config")?;
-        let session =
-            OnnxSession::new(&cfg.model_path, inference, true, environment).with_context(|| {
-                format!(
-                    "failed to load detection model {}",
-                    cfg.model_path.display()
-                )
-            })?;
+        let session = OnnxSession::new(
+            &cfg.model_path,
+            inference,
+            [Some(1), Some(3), None, None],
+            &[Some(1), Some(1), None, None],
+            runtime,
+        )
+        .with_context(|| {
+            format!(
+                "failed to load detection model {}",
+                cfg.model_path.display()
+            )
+        })?;
         let postprocess = DbPostProcess::new(DbPostProcessConfig::from(&cfg));
         Ok(Self {
             cfg,
@@ -66,20 +71,20 @@ impl TextDetector {
         timings.det_inference_ms = elapsed_ms(start);
 
         let start = Instant::now();
-        let boxes = self
-            .postprocess
-            .process_cancellable(pred, img.width(), img.height(), cancellation)?
-            .into_iter()
-            .map(|candidate| candidate.bbox)
-            .collect();
+        let candidates =
+            self.postprocess
+                .process_cancellable(pred, img.width(), img.height(), cancellation)?;
         timings.det_postprocess_ms = elapsed_ms(start);
 
-        Ok(DetectResult { boxes, timings })
+        Ok(DetectResult {
+            candidates,
+            timings,
+        })
     }
 }
 
 pub(crate) struct DetectResult {
-    pub(crate) boxes: Vec<Quad>,
+    pub(crate) candidates: Vec<DetCandidate>,
     pub(crate) timings: OcrTimings,
 }
 

@@ -5,39 +5,49 @@
 //! [`model`], and output data types in [`types`]. Detection, classification,
 //! recognition, image preprocessing, and postprocessing modules are internal
 //! implementation details.
+//!
+//! Fallible synchronous APIs return [`OcrResult<T>`] with a categorized
+//! [`OcrError`]. Match its variants or use [`OcrError::kind`] for recovery;
+//! original backend and I/O causes remain available through `Error::source`.
 
 pub mod cancellation;
 pub(crate) mod cls;
 pub mod config;
 pub(crate) mod db_postprocess;
 pub(crate) mod det;
+pub mod error;
 pub(crate) mod geometry;
 pub mod image_ops;
 pub(crate) mod inference;
 pub mod model;
 pub mod pipeline;
 pub(crate) mod rec;
+pub mod runtime;
 pub mod types;
 
 #[cfg(feature = "tokio")]
 pub mod tokio;
 
 pub use cancellation::{is_cancelled_error, OcrCancellationToken, OcrCancelled};
+pub use error::{
+    ConfigErrorKind, InputLimitKind, ModelErrorKind, OcrError, OcrErrorKind, OcrResult, OcrStage,
+    RuntimeErrorKind,
+};
 pub use pipeline::{DetRecPipeline, PipelineError};
+pub use runtime::OcrRuntime;
+
+/// Version of `rapidocr-core` compiled into the application.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[cfg(feature = "tokio")]
 pub use tokio::{OcrTask, TokioOcrError, TokioRapidOcr};
 
 #[cfg(test)]
 mod e2e_tests;
 
-use std::{
-    path::Path,
-    sync::{Mutex, OnceLock},
-    time::Instant,
-};
+use std::{path::Path, time::Instant};
 
-use anyhow::{bail, Context, Result};
-use ort::environment::Environment;
+use crate::error::{OcrResult as Result, ResultExt};
 
 use crate::{
     cls::TextClassifier,
@@ -45,37 +55,13 @@ use crate::{
     det::TextDetector,
     image_ops::{
         apply_vertical_padding, crop_perspective, load_rgb_image, resize_image_within_bounds,
+        CropTransform,
     },
     rec::TextRecognizer,
-    types::{OcrLine, OcrOutput, OcrTimings, Quad, RecText, TimedOcrOutput},
+    types::{
+        OcrLine, OcrOutput, OcrTextAlignment, OcrTimings, OcrToken, Quad, RecText, TimedOcrOutput,
+    },
 };
-
-static DEFAULT_ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
-static ENVIRONMENT_INIT_LOCK: Mutex<()> = Mutex::new(());
-
-/// Returns the crate's fallback ONNX Runtime environment for [`RapidOcr::new`].
-///
-/// Applications that already own an [`Environment`] should call
-/// [`RapidOcr::new_with_env`] instead so every session in the process shares
-/// the same environment.
-pub(crate) fn default_environment() -> Result<&'static Environment> {
-    if let Some(environment) = DEFAULT_ENVIRONMENT.get() {
-        return Ok(environment);
-    }
-
-    let _guard = ENVIRONMENT_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(environment) = DEFAULT_ENVIRONMENT.get() {
-        return Ok(environment);
-    }
-
-    let environment = ort::init().build()?;
-    let _ = DEFAULT_ENVIRONMENT.set(environment);
-    Ok(DEFAULT_ENVIRONMENT
-        .get()
-        .expect("ONNX Runtime environment set under lock"))
-}
 
 /// Stateful OCR pipeline runner.
 ///
@@ -94,46 +80,48 @@ impl RapidOcr {
     /// Enabled pipeline stages load their ONNX sessions immediately. Disabled
     /// stages do not require their model files or dictionaries to exist.
     pub fn new(cfg: RapidOcrConfig) -> Result<Self> {
-        Self::new_with_env(cfg, default_environment()?)
+        Self::new_inner(cfg, None)
     }
 
-    /// Builds an OCR pipeline using an existing ONNX Runtime environment.
+    /// Builds a pipeline using an explicitly initialized, shared runtime.
     ///
-    /// `ort` allows only one environment per process, so applications that also
-    /// create sessions outside this crate should share theirs here.
-    pub fn new_with_env(cfg: RapidOcrConfig, environment: &Environment) -> Result<Self> {
+    /// Use this when the application selects its own runtime library or shares
+    /// an ONNX environment with other models. Each pipeline still owns its own
+    /// sessions and must be run sequentially through `&mut self`.
+    pub fn new_with_runtime(cfg: RapidOcrConfig, runtime: &OcrRuntime) -> Result<Self> {
+        Self::new_inner(cfg, Some(runtime))
+    }
+
+    fn new_inner(cfg: RapidOcrConfig, runtime: Option<&OcrRuntime>) -> Result<Self> {
         cfg.validate().context("invalid OCR config")?;
         let detector = if cfg.pipeline.use_det {
-            let det_cfg = cfg
-                .det
-                .clone()
-                .context("pipeline.use_det is true but [det] config is missing")?;
+            let det_cfg = cfg.det.clone().ok_or_else(|| {
+                OcrError::invalid_config("pipeline.use_det is true but [det] config is missing")
+            })?;
             Some(
-                TextDetector::new(det_cfg, cfg.inference, environment)
+                TextDetector::new(det_cfg, cfg.inference, runtime)
                     .context("failed to initialize detection stage")?,
             )
         } else {
             None
         };
         let classifier = if cfg.pipeline.use_cls {
-            let cls_cfg = cfg
-                .cls
-                .clone()
-                .context("pipeline.use_cls is true but [cls] config is missing")?;
+            let cls_cfg = cfg.cls.clone().ok_or_else(|| {
+                OcrError::invalid_config("pipeline.use_cls is true but [cls] config is missing")
+            })?;
             Some(
-                TextClassifier::new(cls_cfg, cfg.inference, environment)
+                TextClassifier::new(cls_cfg, cfg.inference, runtime)
                     .context("failed to initialize classification stage")?,
             )
         } else {
             None
         };
         let recognizer = if cfg.pipeline.use_rec {
-            let rec_cfg = cfg
-                .rec
-                .clone()
-                .context("pipeline.use_rec is true but [rec] config is missing")?;
+            let rec_cfg = cfg.rec.clone().ok_or_else(|| {
+                OcrError::invalid_config("pipeline.use_rec is true but [rec] config is missing")
+            })?;
             Some(
-                TextRecognizer::new(rec_cfg, cfg.inference, environment)
+                TextRecognizer::new(rec_cfg, cfg.inference, runtime)
                     .context("failed to initialize recognition stage")?,
             )
         } else {
@@ -224,7 +212,9 @@ impl RapidOcr {
     ///
     /// With detection disabled, the whole input image is treated as one
     /// recognition crop. With recognition disabled, the output contains detected
-    /// boxes with empty text and score `0.0`.
+    /// boxes with empty text, recognition score `0.0`, and a separate
+    /// [`OcrLine::detection_score`]. [`OcrLine::rotation`] records classification
+    /// and the additional crop rotation when classification is enabled.
     pub fn run_image_timed(&mut self, image: &image::RgbImage) -> Result<TimedOcrOutput> {
         self.run_image_cancellable_timed(image, &OcrCancellationToken::new())
     }
@@ -239,16 +229,21 @@ impl RapidOcr {
         let mut timings = OcrTimings::default();
         cancellation.checkpoint()?;
         if image.width() == 0 || image.height() == 0 {
-            bail!("invalid image: width and height must be greater than 0");
+            return Err(OcrError::invalid_input(
+                None,
+                "invalid image: width and height must be greater than 0",
+            ));
         }
 
         let detection_enabled = self.detector.is_some();
         let needs_recognition = self.recognizer.is_some();
-        let (boxes, crops) = if detection_enabled {
-            let (boxes, crops, det_timings) =
-                self.detect_and_crop_timed(image, needs_recognition, cancellation)?;
-            timings.add_assign(&det_timings);
-            (boxes, crops)
+        let return_tokens =
+            needs_recognition && self.cfg.rec.as_ref().is_some_and(|rec| rec.return_tokens);
+        let (mut lines, crops, transforms) = if detection_enabled {
+            let det =
+                self.detect_and_crop_timed(image, needs_recognition, return_tokens, cancellation)?;
+            timings.add_assign(&det.timings);
+            (det.lines, det.crops, det.transforms)
         } else {
             let bbox = Quad::from_xyxy(
                 0.0,
@@ -256,29 +251,25 @@ impl RapidOcr {
                 image.width().saturating_sub(1) as f32,
                 image.height().saturating_sub(1) as f32,
             );
-            (vec![bbox], vec![image.clone()])
+            (
+                vec![OcrLine::detection_only(bbox)],
+                vec![image.clone()],
+                return_tokens.then(|| vec![CropTransform::identity(image.width(), image.height())]),
+            )
         };
         cancellation.checkpoint()?;
 
         let Some(recognizer) = &mut self.recognizer else {
-            let lines = boxes
-                .into_iter()
-                .map(|bbox| OcrLine {
-                    bbox,
-                    text: String::new(),
-                    score: 0.0,
-                })
-                .collect();
             timings.total_ms = elapsed_ms(total_start);
-            return Ok(TimedOcrOutput {
-                output: OcrOutput { lines },
-                timings,
-            });
+            return Ok(TimedOcrOutput::new(OcrOutput::new(lines), timings));
         };
 
         let crops = if let Some(classifier) = &mut self.classifier {
             let cls = classifier.classify_and_rotate_owned_timed(crops, cancellation)?;
             timings.add_assign(&cls.timings);
+            for (line, rotation) in lines.iter_mut().zip(cls.rotations) {
+                line.rotation = Some(rotation);
+            }
             cls.imgs
         } else {
             crops
@@ -288,38 +279,71 @@ impl RapidOcr {
 
         let start = Instant::now();
         cancellation.checkpoint()?;
-        let lines = boxes
-            .into_iter()
-            .zip(rec.texts)
-            .filter_map(|(bbox, text)| {
-                if text.text.trim().is_empty() {
-                    return None;
-                }
-                if detection_enabled && text.score < self.cfg.text_score {
-                    return None;
-                }
-                Some(OcrLine {
-                    bbox,
-                    text: text.text,
-                    score: text.score,
-                })
-            })
-            .collect();
+        let mut output_lines = Vec::with_capacity(lines.len());
+        for (index, (mut line, text)) in lines.into_iter().zip(rec.texts).enumerate() {
+            cancellation.checkpoint()?;
+            if text.text.trim().is_empty()
+                || (detection_enabled && text.score < self.cfg.text_score)
+            {
+                continue;
+            }
+            if let Some(alignment) = text.alignment {
+                let transform = transforms
+                    .as_ref()
+                    .and_then(|transforms| transforms.get(index))
+                    .ok_or_else(|| {
+                        OcrError::runtime(
+                            RuntimeErrorKind::Execution,
+                            "recognition crop transform is missing",
+                        )
+                    })?;
+                let applied_degrees = line
+                    .rotation
+                    .as_ref()
+                    .map_or(0, |rotation| rotation.applied_degrees);
+                let mapping = transform.selection_mapping(applied_degrees);
+                let tokens = alignment
+                    .tokens
+                    .into_iter()
+                    .map(|token| {
+                        let bbox = transform.selection_quad(token.x_range, applied_degrees);
+                        OcrToken::new(
+                            token.text_range,
+                            token.score,
+                            token.timestep_range,
+                            token.x_center,
+                            token.x_range,
+                            bbox,
+                        )
+                    })
+                    .collect();
+                line.text_alignment = Some(
+                    OcrTextAlignment::new(
+                        alignment.input_width,
+                        alignment.valid_width,
+                        alignment.time_steps,
+                        tokens,
+                    )
+                    .with_mapping(mapping),
+                );
+            }
+            line.text = text.text;
+            line.score = text.score;
+            output_lines.push(line);
+        }
         timings.output_filter_ms = elapsed_ms(start);
         timings.total_ms = elapsed_ms(total_start);
 
-        Ok(TimedOcrOutput {
-            output: OcrOutput { lines },
-            timings,
-        })
+        Ok(TimedOcrOutput::new(OcrOutput::new(output_lines), timings))
     }
 
     fn detect_and_crop_timed(
         &mut self,
         image: &image::RgbImage,
         needs_crops: bool,
+        return_transforms: bool,
         cancellation: &OcrCancellationToken,
-    ) -> Result<(Vec<Quad>, Vec<image::RgbImage>, OcrTimings)> {
+    ) -> Result<DetectedCrops> {
         let mut timings = OcrTimings::default();
         cancellation.checkpoint()?;
         let original_width = image.width();
@@ -335,28 +359,47 @@ impl RapidOcr {
         let detector = self
             .detector
             .as_mut()
-            .context("detection stage is not enabled")?;
+            .ok_or_else(|| OcrError::invalid_config("detection stage is not enabled"))?;
         let det = detector.detect_timed(&det_image, cancellation)?;
         timings.add_assign(&det.timings);
-        let mut boxes = det.boxes;
+        let mut lines = det
+            .candidates
+            .into_iter()
+            .map(|candidate| {
+                OcrLine::detection_only(candidate.bbox).with_detection_score(candidate.score)
+            })
+            .collect::<Vec<_>>();
 
         let start = Instant::now();
         // Crops are extracted from the exact padded detector image that produced
         // the boxes. Only after crop generation do we remove padding and scale
         // coordinates back to the caller's original image space.
+        let mut transforms = return_transforms.then(|| Vec::with_capacity(lines.len()));
         let crops = if needs_crops {
-            let mut crops = Vec::with_capacity(boxes.len());
-            for bbox in &boxes {
+            let mut crops = Vec::with_capacity(lines.len());
+            for line in &lines {
                 cancellation.checkpoint()?;
-                crops.push(crop_perspective(&det_image, bbox)?);
+                let (crop, transform) =
+                    crop_perspective(&det_image, &line.bbox, return_transforms)?;
+                crops.push(crop);
+                if let (Some(transforms), Some(mut transform)) = (&mut transforms, transform) {
+                    transform.map_pipeline_to_source(
+                        ratio_w,
+                        ratio_h,
+                        padding_top,
+                        image.dimensions(),
+                    );
+                    transforms.push(transform);
+                }
             }
             crops
         } else {
             Vec::new()
         };
 
-        for b in &mut boxes {
+        for line in &mut lines {
             cancellation.checkpoint()?;
+            let b = &mut line.bbox;
             if padding_top > 0 {
                 for point in &mut b.points {
                     point[1] -= padding_top as f32;
@@ -367,8 +410,20 @@ impl RapidOcr {
         }
         timings.crop_ms = elapsed_ms(start);
 
-        Ok((boxes, crops, timings))
+        Ok(DetectedCrops {
+            lines,
+            crops,
+            transforms,
+            timings,
+        })
     }
+}
+
+struct DetectedCrops {
+    lines: Vec<OcrLine>,
+    crops: Vec<image::RgbImage>,
+    transforms: Option<Vec<CropTransform>>,
+    timings: OcrTimings,
 }
 
 /// Pipeline-level preprocessing parameters shared by [`RapidOcr`] and the
@@ -392,7 +447,13 @@ impl From<&RapidOcrConfig> for DetPreprocess {
     }
 }
 
-/// Runs detection on `image` and returns boxes scaled back to the caller's
+pub(crate) struct DetectedCropBatch {
+    pub lines: Vec<OcrLine>,
+    pub crops: Vec<image::RgbImage>,
+    pub transforms: Option<Vec<CropTransform>>,
+}
+
+/// Runs detection on `image` and returns lines scaled back to the caller's
 /// image space plus recognition crops extracted from the padded detector
 /// image that produced the boxes. Shared by the sequential [`RapidOcr`] and
 /// the parallel pipeline's detection workers.
@@ -401,8 +462,9 @@ pub(crate) fn detect_and_crop(
     image: &image::RgbImage,
     pre: &DetPreprocess,
     needs_crops: bool,
+    return_transforms: bool,
     cancellation: &OcrCancellationToken,
-) -> Result<(Vec<Quad>, Vec<image::RgbImage>)> {
+) -> Result<DetectedCropBatch> {
     cancellation.checkpoint()?;
     let original_width = image.width();
     let original_height = image.height();
@@ -413,24 +475,40 @@ pub(crate) fn detect_and_crop(
         apply_vertical_padding(&resized, pre.width_height_ratio, pre.min_height)?;
 
     let det = detector.detect_timed(&det_image, cancellation)?;
-    let mut boxes = det.boxes;
+    let mut lines = det
+        .candidates
+        .into_iter()
+        .map(|candidate| {
+            OcrLine::detection_only(candidate.bbox).with_detection_score(candidate.score)
+        })
+        .collect::<Vec<_>>();
 
-    // Crops are extracted from the exact padded detector image that produced
-    // the boxes. Only after crop generation do we remove padding and scale
-    // coordinates back to the caller's original image space.
+    let mut transforms = return_transforms.then(|| Vec::with_capacity(lines.len()));
     let crops = if needs_crops {
-        let mut crops = Vec::with_capacity(boxes.len());
-        for bbox in &boxes {
+        let mut crops = Vec::with_capacity(lines.len());
+        for line in &lines {
             cancellation.checkpoint()?;
-            crops.push(crop_perspective(&det_image, bbox)?);
+            let (crop, transform) =
+                crop_perspective(&det_image, &line.bbox, return_transforms)?;
+            crops.push(crop);
+            if let (Some(transforms), Some(mut transform)) = (&mut transforms, transform) {
+                transform.map_pipeline_to_source(
+                    ratio_w,
+                    ratio_h,
+                    padding_top,
+                    image.dimensions(),
+                );
+                transforms.push(transform);
+            }
         }
         crops
     } else {
         Vec::new()
     };
 
-    for b in &mut boxes {
+    for line in &mut lines {
         cancellation.checkpoint()?;
+        let b = &mut line.bbox;
         if padding_top > 0 {
             for point in &mut b.points {
                 point[1] -= padding_top as f32;
@@ -440,35 +518,74 @@ pub(crate) fn detect_and_crop(
         b.clip(original_width, original_height);
     }
 
-    Ok((boxes, crops))
+    Ok(DetectedCropBatch {
+        lines,
+        crops,
+        transforms,
+    })
 }
 
-/// Zips detected boxes with recognized texts into lines, dropping empty reads
-/// and (for detected boxes) reads below `text_score`. Shared by the
-/// sequential [`RapidOcr`] and the parallel pipeline's recognition worker.
+/// Zips detected lines with recognition output, dropping empty reads and (for
+/// detected boxes) reads below `text_score`. Shared by the sequential
+/// [`RapidOcr`] and the parallel pipeline's recognition worker.
 pub(crate) fn build_lines(
-    boxes: Vec<Quad>,
+    lines: Vec<OcrLine>,
     texts: Vec<RecText>,
+    transforms: Option<&[CropTransform]>,
     text_score: f32,
     detection_enabled: bool,
-) -> Vec<OcrLine> {
-    boxes
-        .into_iter()
-        .zip(texts)
-        .filter_map(|(bbox, text)| {
-            if text.text.trim().is_empty() {
-                return None;
-            }
-            if detection_enabled && text.score < text_score {
-                return None;
-            }
-            Some(OcrLine {
-                bbox,
-                text: text.text,
-                score: text.score,
-            })
-        })
-        .collect()
+    cancellation: &OcrCancellationToken,
+) -> Result<Vec<OcrLine>> {
+    let mut output = Vec::with_capacity(lines.len());
+    for (index, (mut line, text)) in lines.into_iter().zip(texts).enumerate() {
+        cancellation.checkpoint()?;
+        if text.text.trim().is_empty() || (detection_enabled && text.score < text_score) {
+            continue;
+        }
+        if let Some(alignment) = text.alignment {
+            let transform = transforms
+                .and_then(|transforms| transforms.get(index))
+                .ok_or_else(|| {
+                    OcrError::runtime(
+                        RuntimeErrorKind::Execution,
+                        "recognition crop transform is missing",
+                    )
+                })?;
+            let applied_degrees = line
+                .rotation
+                .as_ref()
+                .map_or(0, |rotation| rotation.applied_degrees);
+            let mapping = transform.selection_mapping(applied_degrees);
+            let tokens = alignment
+                .tokens
+                .into_iter()
+                .map(|token| {
+                    let bbox = transform.selection_quad(token.x_range, applied_degrees);
+                    OcrToken::new(
+                        token.text_range,
+                        token.score,
+                        token.timestep_range,
+                        token.x_center,
+                        token.x_range,
+                        bbox,
+                    )
+                })
+                .collect();
+            line.text_alignment = Some(
+                OcrTextAlignment::new(
+                    alignment.input_width,
+                    alignment.valid_width,
+                    alignment.time_steps,
+                    tokens,
+                )
+                .with_mapping(mapping),
+            );
+        }
+        line.text = text.text;
+        line.score = text.score;
+        output.push(line);
+    }
+    Ok(output)
 }
 
 fn elapsed_ms(start: Instant) -> f64 {

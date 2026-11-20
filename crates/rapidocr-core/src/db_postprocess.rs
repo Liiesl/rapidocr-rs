@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use anyhow::Result;
+use crate::error::{OcrError, OcrResult as Result};
 use ndarray::{ArrayD, Ix4};
 
 use crate::{
@@ -37,7 +37,6 @@ impl From<&DetConfig> for DbPostProcessConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct DetCandidate {
     pub(crate) bbox: Quad,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) score: f32,
 }
 
@@ -68,7 +67,9 @@ impl DbPostProcess {
         cancellation: &OcrCancellationToken,
     ) -> Result<Vec<DetCandidate>> {
         cancellation.checkpoint()?;
-        let pred = pred.into_dimensionality::<Ix4>()?;
+        let pred = pred.into_dimensionality::<Ix4>().map_err(|source| {
+            OcrError::incompatible_model("detection output must have rank 4").with_source(source)
+        })?;
         let map_h = pred.shape()[2];
         let map_w = pred.shape()[3];
         // Python RapidOCR dilates the threshold mask before contour extraction.
@@ -441,7 +442,7 @@ fn polygon_scanline_spans(
 
     intersections.sort_by(|a, b| a.total_cmp(b));
     let mut spans = Vec::new();
-    for pair in intersections.chunks_exact(2) {
+    for pair in intersections.as_chunks::<2>().0 {
         let start = pair[0].ceil().max(0.0) as isize;
         let end = pair[1].floor().min(width.saturating_sub(1) as f32) as isize;
         if start <= end {
@@ -519,7 +520,10 @@ fn sort_candidates(mut boxes: Vec<DetCandidate>) -> Vec<DetCandidate> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, path::PathBuf};
+    use std::{
+        env, fs,
+        path::{Path, PathBuf},
+    };
 
     use ndarray::ArrayD;
     use ndarray_npy::read_npy;
@@ -555,6 +559,10 @@ mod tests {
 
     #[derive(Debug, Deserialize)]
     struct Fixture {
+        source: String,
+        source_commit: String,
+        source_package_version: String,
+        model_version: String,
         dest_shape: [u32; 2],
         boxes: Vec<[[f32; 2]; 4]>,
         scores: Vec<f32>,
@@ -593,6 +601,7 @@ mod tests {
                 &fs::read_to_string(fixture_dir.join("expected.json")).unwrap(),
             )
             .unwrap();
+            assert_fixture_provenance(&expected, &fixture_dir);
 
             let processor = DbPostProcess::new(DbPostProcessConfig {
                 thresh: 0.3,
@@ -659,6 +668,30 @@ mod tests {
 
     fn default_max_mean_center_delta() -> f32 {
         20.0
+    }
+
+    fn assert_fixture_provenance(fixture: &Fixture, fixture_dir: &Path) {
+        assert_eq!(
+            fixture.source,
+            "python-rapidocr",
+            "{}",
+            fixture_dir.display()
+        );
+        assert_non_empty_provenance(&fixture.source_commit, "source_commit", fixture_dir);
+        assert_non_empty_provenance(
+            &fixture.source_package_version,
+            "source_package_version",
+            fixture_dir,
+        );
+        assert_non_empty_provenance(&fixture.model_version, "model_version", fixture_dir);
+    }
+
+    fn assert_non_empty_provenance(value: &str, field: &str, fixture_dir: &Path) {
+        assert!(
+            !value.trim().is_empty(),
+            "missing {field} in {}",
+            fixture_dir.display()
+        );
     }
 
     fn default_max_mean_score_delta() -> f32 {

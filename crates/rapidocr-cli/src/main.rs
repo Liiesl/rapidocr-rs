@@ -1,9 +1,11 @@
 use std::{path::PathBuf, time::Instant};
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use rapidocr_core::{
-    config::{ExecutionProvider, RapidOcrConfig},
+    config::{
+        ConfigLoadOptions, ConfigParseMode, ExecutionProvider, ModelPathBase, RapidOcrConfig,
+    },
     model::{
         available_model_set_names, model_set_by_name, ModelCache, ModelDownloadMode, ModelSetSpec,
         DEFAULT_MODEL_SET_NAME,
@@ -21,6 +23,18 @@ struct Args {
     #[arg(short, long)]
     config: Option<PathBuf>,
 
+    /// Accept unknown TOML fields and let legacy top-level flags override `[pipeline]`.
+    #[arg(long, requires = "config")]
+    config_compat: bool,
+
+    /// Base for relative model/dictionary paths in --config (cwd preserves existing configs).
+    #[arg(long, value_enum, default_value_t = ConfigPathBase::Cwd, conflicts_with = "config_base_dir")]
+    config_path_base: ConfigPathBase,
+
+    /// Explicit base directory for model/dictionary paths in --config.
+    #[arg(long, requires = "config")]
+    config_base_dir: Option<PathBuf>,
+
     #[arg(long, default_value = "models")]
     model_dir: PathBuf,
 
@@ -36,6 +50,10 @@ struct Args {
     #[arg(long)]
     directml: bool,
 
+    /// Path to an application-provided ONNX Runtime library (requires load-dynamic).
+    #[arg(long)]
+    ort_dylib: Option<PathBuf>,
+
     #[arg(long)]
     no_det: bool,
 
@@ -45,6 +63,10 @@ struct Args {
     #[arg(long)]
     no_rec: bool,
 
+    /// Include CTC token alignment and estimated text-selection cells.
+    #[arg(long)]
+    return_tokens: bool,
+
     #[arg(long, default_value_t = 1)]
     repeat: usize,
 
@@ -53,6 +75,34 @@ struct Args {
 
     #[arg(long)]
     benchmark_json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ConfigPathBase {
+    Cwd,
+    Config,
+}
+
+fn load_config(path: &std::path::Path, args: &Args) -> rapidocr_core::OcrResult<RapidOcrConfig> {
+    let parse_mode = if args.config_compat {
+        ConfigParseMode::Compatible
+    } else {
+        ConfigParseMode::Strict
+    };
+    let path_base = match &args.config_base_dir {
+        Some(base) => ModelPathBase::Directory(base.clone()),
+        None => match args.config_path_base {
+            ConfigPathBase::Cwd if args.config_compat => ModelPathBase::AsProvided,
+            ConfigPathBase::Cwd => ModelPathBase::WorkingDirectory,
+            ConfigPathBase::Config => ModelPathBase::ConfigDirectory,
+        },
+    };
+    RapidOcrConfig::from_toml_file_with_options(
+        path,
+        &ConfigLoadOptions::new()
+            .with_parse_mode(parse_mode)
+            .with_model_path_base(path_base),
+    )
 }
 
 fn main() -> Result<()> {
@@ -72,7 +122,7 @@ fn main() -> Result<()> {
     })?;
 
     let mut cfg = if let Some(config_path) = &args.config {
-        RapidOcrConfig::from_toml_file(config_path)?
+        load_config(config_path, &args)?
     } else {
         let cache = ModelCache::new(&args.model_dir);
         let mode = if args.no_download {
@@ -91,7 +141,20 @@ fn main() -> Result<()> {
     apply_overrides(&mut cfg, &args);
     cfg.validate()?;
     let model_load_start = Instant::now();
-    let mut ocr = RapidOcr::new(cfg)?;
+    let mut ocr = if let Some(path) = &args.ort_dylib {
+        #[cfg(feature = "load-dynamic")]
+        {
+            let runtime = rapidocr_core::OcrRuntime::load_from(path)?;
+            RapidOcr::new_with_runtime(cfg, &runtime)?
+        }
+        #[cfg(not(feature = "load-dynamic"))]
+        {
+            let _ = path;
+            anyhow::bail!("--ort-dylib requires the `load-dynamic` Cargo feature");
+        }
+    } else {
+        RapidOcr::new(cfg)?
+    };
     let model_load_ms = model_load_start.elapsed().as_secs_f64() * 1000.0;
     let repeat = args.repeat.max(1);
     let mut elapsed = Vec::with_capacity(repeat);
@@ -141,7 +204,20 @@ fn main() -> Result<()> {
 
     if !args.quiet {
         for line in output.unwrap().lines {
-            println!("{:.5}\t{}\t{:?}", line.score, line.text, line.bbox.points);
+            print!("{:.5}\t{}\t{:?}", line.score, line.text, line.bbox.points);
+            if let Some(score) = line.detection_score {
+                print!("\tdet_score={score:.5}");
+            }
+            if let Some(rotation) = line.rotation {
+                print!(
+                    "\tcls_label={:?}\tcls_score={:.5}\trotation={}deg",
+                    rotation.label, rotation.score, rotation.applied_degrees
+                );
+            }
+            if let Some(alignment) = line.text_alignment {
+                print!("\ttext_alignment={}", serde_json::to_string(&alignment)?);
+            }
+            println!();
         }
     }
     Ok(())
@@ -190,11 +266,159 @@ fn apply_overrides(cfg: &mut RapidOcrConfig, args: &Args) {
     if args.directml {
         cfg.inference.execution_provider = ExecutionProvider::DirectMl;
     }
+    if args.return_tokens {
+        if let Some(rec) = &mut cfg.rec {
+            rec.return_tokens = true;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs,
+        io::Write,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_CONFIG: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn return_tokens_is_an_explicit_enable_override() {
+        let mut cfg = RapidOcrConfig::ppocr_v6_small("models");
+        let args = Args::try_parse_from(["rapidocr", "--return-tokens"]).unwrap();
+        apply_overrides(&mut cfg, &args);
+        assert!(cfg.rec.as_ref().unwrap().return_tokens);
+        let args = Args::try_parse_from(["rapidocr"]).unwrap();
+        apply_overrides(&mut cfg, &args);
+        assert!(cfg.rec.as_ref().unwrap().return_tokens);
+    }
+
+    struct TestConfig(PathBuf);
+
+    impl TestConfig {
+        fn new(prefix: &str) -> Self {
+            let text = format!(
+                "{prefix}{}",
+                RapidOcrConfig::ppocr_v6_small("models")
+                    .to_toml_string()
+                    .unwrap()
+            );
+            loop {
+                let id = NEXT_CONFIG.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "rapidocr-cli-config-{}-{id}.toml",
+                    std::process::id()
+                ));
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        file.write_all(text.as_bytes()).unwrap();
+                        return Self(path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("failed to create config fixture: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TestConfig {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn config_is_strict_by_default_and_compat_flag_restores_legacy_overrides() {
+        let config = TestConfig::new("extension = true\nuse_det = false\n");
+        let path = config.0.to_str().unwrap();
+        let strict = Args::try_parse_from(["rapidocr", "--config", path]).unwrap();
+        let error = load_config(&config.0, &strict).unwrap_err();
+        assert!(matches!(
+            error,
+            rapidocr_core::OcrError::Config {
+                kind: rapidocr_core::ConfigErrorKind::UnknownField,
+                ..
+            }
+        ));
+        let compat =
+            Args::try_parse_from(["rapidocr", "--config", path, "--config-compat"]).unwrap();
+        assert!(!load_config(&config.0, &compat).unwrap().pipeline.use_det);
+    }
+
+    #[test]
+    fn config_compat_preserves_paths_and_unused_empty_stage_paths() {
+        let config = TestConfig::new("use_det = false\n");
+        let mut parsed = RapidOcrConfig::from_toml_file(&config.0).unwrap();
+        parsed.det.as_mut().unwrap().model_path = PathBuf::new();
+        parsed.write_toml_file(&config.0).unwrap();
+        let path = config.0.to_str().unwrap();
+        let compat =
+            Args::try_parse_from(["rapidocr", "--config", path, "--config-compat"]).unwrap();
+        let loaded = load_config(&config.0, &compat).unwrap();
+        assert!(loaded.det.unwrap().model_path.as_os_str().is_empty());
+        assert_eq!(
+            loaded.rec.unwrap().dict_path,
+            PathBuf::from("models/ppocrv6_dict.txt")
+        );
+    }
+
+    #[test]
+    fn config_path_flags_select_cwd_config_directory_and_an_explicit_base() {
+        let config = TestConfig::new("");
+        let path = config.0.to_str().unwrap();
+        let cwd = Args::try_parse_from(["rapidocr", "--config", path]).unwrap();
+        assert_eq!(
+            load_config(&config.0, &cwd).unwrap().rec.unwrap().dict_path,
+            std::env::current_dir()
+                .unwrap()
+                .join("models/ppocrv6_dict.txt")
+        );
+        let relative =
+            Args::try_parse_from(["rapidocr", "--config", path, "--config-path-base", "config"])
+                .unwrap();
+        assert_eq!(
+            load_config(&config.0, &relative)
+                .unwrap()
+                .rec
+                .unwrap()
+                .dict_path,
+            config.0.parent().unwrap().join("models/ppocrv6_dict.txt")
+        );
+        let explicit = Args::try_parse_from([
+            "rapidocr",
+            "--config",
+            path,
+            "--config-base-dir",
+            "deployment",
+        ])
+        .unwrap();
+        assert_eq!(
+            load_config(&config.0, &explicit)
+                .unwrap()
+                .rec
+                .unwrap()
+                .dict_path,
+            std::env::current_dir()
+                .unwrap()
+                .join("deployment/models/ppocrv6_dict.txt")
+        );
+        assert!(Args::try_parse_from([
+            "rapidocr",
+            "--config",
+            path,
+            "--config-path-base",
+            "config",
+            "--config-base-dir",
+            "deployment"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn select_model_set_accepts_default_model_set() {

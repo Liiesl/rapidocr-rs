@@ -1,15 +1,15 @@
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
 use image::{imageops, RgbImage};
 use ndarray::{s, Array4, Ix2};
-use ort::environment::Environment;
 
 use crate::{
     cancellation::OcrCancellationToken,
     config::{ClsConfig, InferenceOptions},
+    error::{OcrError, OcrResult as Result, ResultExt},
     inference::OnnxSession,
-    types::OcrTimings,
+    types::{OcrRotation, OcrTimings},
+    OcrRuntime,
 };
 
 #[derive(Debug, Clone)]
@@ -27,16 +27,27 @@ impl TextClassifier {
     pub(crate) fn new(
         cfg: ClsConfig,
         inference: InferenceOptions,
-        environment: &Environment,
+        runtime: Option<&OcrRuntime>,
     ) -> Result<Self> {
         cfg.validate().context("invalid classification config")?;
-        let session =
-            OnnxSession::new(&cfg.model_path, inference, false, environment).with_context(|| {
-                format!(
-                    "failed to load classification model {}",
-                    cfg.model_path.display()
-                )
-            })?;
+        let session = OnnxSession::new(
+            &cfg.model_path,
+            inference,
+            [
+                None,
+                Some(3),
+                Some(cfg.image_shape[1]),
+                Some(cfg.image_shape[2]),
+            ],
+            &[None, Some(cfg.labels.len())],
+            runtime,
+        )
+        .with_context(|| {
+            format!(
+                "failed to load classification model {}",
+                cfg.model_path.display()
+            )
+        })?;
         Ok(Self { cfg, session })
     }
 
@@ -59,7 +70,9 @@ impl TextClassifier {
             cancellation.checkpoint()?;
             let [channels, img_h, img_w] = self.cfg.image_shape;
             if channels != 3 {
-                bail!("only 3-channel classification input is supported");
+                return Err(OcrError::invalid_config(
+                    "only 3-channel classification input is supported",
+                ));
             }
 
             let start = Instant::now();
@@ -76,7 +89,11 @@ impl TextClassifier {
             timings.cls_inference_ms += elapsed_ms(start);
 
             let start = Instant::now();
-            let pred = pred.into_dimensionality::<Ix2>()?;
+            let pred = pred.into_dimensionality::<Ix2>().map_err(|source| {
+                OcrError::incompatible_model("classification output must have rank 2")
+                    .with_model_path(&self.cfg.model_path)
+                    .with_source(source)
+            })?;
             for row in pred.outer_iter() {
                 cancellation.checkpoint()?;
                 let (idx, score) = row
@@ -85,12 +102,18 @@ impl TextClassifier {
                     .max_by(|(_, a), (_, b)| a.total_cmp(b))
                     .map(|(idx, score)| (idx, *score))
                     .unwrap_or((0, 0.0));
-                let label = self
-                    .cfg
-                    .labels
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| idx.to_string());
+                if !score.is_finite() {
+                    return Err(OcrError::incompatible_model(
+                        "classification output contains a non-finite confidence",
+                    )
+                    .with_model_path(&self.cfg.model_path));
+                }
+                let label = self.cfg.labels.get(idx).cloned().ok_or_else(|| {
+                    OcrError::incompatible_model(
+                        "classification output class is not present in cls.labels",
+                    )
+                    .with_model_path(&self.cfg.model_path)
+                })?;
                 results.push(ClsResult { label, score });
             }
             timings.cls_postprocess_ms += elapsed_ms(start);
@@ -108,20 +131,31 @@ impl TextClassifier {
             mut timings,
         } = self.classify_timed(&imgs, cancellation)?;
         let start = Instant::now();
+        let mut rotations = Vec::with_capacity(cls.len());
         for (img, cls) in imgs.iter_mut().zip(cls) {
             cancellation.checkpoint()?;
-            if cls.label.contains("180") && cls.score > self.cfg.thresh {
+            let applied_degrees = if cls.label.contains("180") && cls.score > self.cfg.thresh {
                 *img = imageops::rotate180(img);
-            }
+                180
+            } else {
+                0
+            };
+            rotations.push(OcrRotation::new(cls.label, cls.score, applied_degrees));
         }
         timings.cls_postprocess_ms += elapsed_ms(start);
-        Ok(RotatedClassifyResult { imgs, timings })
+        Ok(RotatedClassifyResult {
+            imgs,
+            rotations,
+            timings,
+        })
     }
 
     fn resize_norm_img(&self, img: &RgbImage) -> Result<ndarray::Array3<f32>> {
         let [channels, img_h, img_w] = self.cfg.image_shape;
         if channels != 3 {
-            bail!("only 3-channel classification input is supported");
+            return Err(OcrError::invalid_config(
+                "only 3-channel classification input is supported",
+            ));
         }
 
         let ratio = img.width() as f32 / img.height().max(1) as f32;
@@ -152,9 +186,47 @@ pub(crate) struct ClassifyResult {
 
 pub(crate) struct RotatedClassifyResult {
     pub(crate) imgs: Vec<RgbImage>,
+    pub(crate) rotations: Vec<OcrRotation>,
     pub(crate) timings: OcrTimings,
 }
 
 fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn reported_rotation_matches_the_crop_transform() {
+        let image = RgbImage::from_fn(2, 2, |x, y| Rgb([(x + y * 2) as u8, 0, 0]));
+        for (threshold, label, expected_degrees) in
+            [(0.8, "180", 180), (0.9, "180", 0), (0.8, "0", 0)]
+        {
+            let config = ClsConfig::new(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/constant-cls.onnx"),
+                [3, 48, 192],
+                1,
+                threshold,
+                vec!["unused".into(), label.into()],
+            );
+            let mut classifier =
+                TextClassifier::new(config, InferenceOptions::default(), None).unwrap();
+            let result = classifier
+                .classify_and_rotate_owned_timed(vec![image.clone()], &OcrCancellationToken::new())
+                .unwrap();
+            assert_eq!(result.rotations[0].label, label);
+            assert_eq!(result.rotations[0].score, 0.9);
+            assert_eq!(result.rotations[0].applied_degrees, expected_degrees);
+            let expected = if expected_degrees == 180 {
+                imageops::rotate180(&image)
+            } else {
+                image.clone()
+            };
+            assert_eq!(result.imgs[0], expected);
+        }
+    }
 }
